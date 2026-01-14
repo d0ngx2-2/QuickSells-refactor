@@ -14,6 +14,7 @@ public class AuthSignupResponse {
     private final String email;
     private final String name;
     private final String phone;
+    private final String address;
     private final String birth;
     private final String role;
     private final LocalDateTime createdAt;
@@ -25,6 +26,7 @@ public class AuthSignupResponse {
                 user.getEmail(),
                 user.getName(),
                 user.getPhone(),
+                user.getAddress(),
                 user.getBirth(),
                 user.getRole().name(),
                 user.getCreatedAt());
