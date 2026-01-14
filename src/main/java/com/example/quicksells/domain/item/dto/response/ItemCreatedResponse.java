@@ -1,21 +1,20 @@
 package com.example.quicksells.domain.item.dto.response;
 
 import com.example.quicksells.domain.item.dto.dto.ItemDto;
-import com.example.quicksells.domain.item.dto.dto.UserInfoDto;
+import com.example.quicksells.domain.item.dto.dto.ItemInfoDto;
+import com.example.quicksells.domain.item.entity.Item;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
-
-import java.time.LocalDateTime;
 
 @Getter
 @AllArgsConstructor
 public class ItemCreatedResponse {
     private final Long id;
     private final Long userId;
-    private final UserInfoDto user;
+    private final ItemInfoDto user;
 
-    public static ItemCreatedResponse from(ItemDto dto) {
-        return new ItemCreatedResponse(dto.getId(), dto.getUserId(),
-                new UserInfoDto(dto.getName(), dto.getHopePrice(), dto.getDescription(), dto.getImage(), dto.isStatus(), dto.getRole(), dto.getCreatedAt()));
+    public static ItemCreatedResponse from(Item item) {
+        return new ItemCreatedResponse(item.getId(), item.getUser().getId(),
+                new ItemInfoDto(item.getName(), item.getHopePrice(), item.getDescription(), item.getImage(), item.isStatus(), item.getUser().getRole(), item.getCreatedAt()));
     }
 }
