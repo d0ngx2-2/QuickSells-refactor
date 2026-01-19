@@ -18,7 +18,6 @@ public class InformationGetResponse {
     private final LocalDateTime createdAt;
     private final LocalDateTime updatedAt;
 
-
     public static InformationGetResponse from(Information information) {
         return new InformationGetResponse(
                 information.getId(),
