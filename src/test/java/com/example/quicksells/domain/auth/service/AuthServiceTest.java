@@ -47,11 +47,11 @@ class AuthServiceTest {
     private AuthService authService;
 
     @Test
-    @DisplayName("유저 회원가입 성공")
+    @DisplayName("���� ȸ������ ����")
     void createUser_success() {
 
         // given
-        AuthSignupRequest request = new AuthSignupRequest("test@test.com", "password", "홍길동", "010-0000-1111", "서울시 관악구", "20010101");
+        AuthSignupRequest request = new AuthSignupRequest("test@test.com", "password", "ȫ�浿", "010-0000-1111", "����� ���Ǳ�", "20010101");
 
         when(userRepository.existsByEmail(request.getEmail())).thenReturn(false);
         when(userRepository.existsByPhone(request.getPhone())).thenReturn(false);
@@ -74,26 +74,26 @@ class AuthServiceTest {
     }
 
     @Test
-    @DisplayName("유저 회원가입 실패 - 이미 존재하는 이메일")
+    @DisplayName("���� ȸ������ ���� - �̹� �����ϴ� �̸���")
     void createUser_exists_email() {
 
         // given
-        AuthSignupRequest request = new AuthSignupRequest("test@test.com", "password", "홍길동", "010-0000-1111", "서울시 관악구", "20010101");
+        AuthSignupRequest request = new AuthSignupRequest("test@test.com", "password", "ȫ�浿", "010-0000-1111", "����� ���Ǳ�", "20010101");
 
         when(userRepository.existsByEmail(request.getEmail())).thenReturn(true);
 
         // when & then
         assertThatThrownBy(() -> authService.createUser(request))
                 .isInstanceOf(CustomException.class)
-                .hasMessage("이미 사용 중인 이메일입니다.");
+                .hasMessage("�̹� ��� ���� �̸����Դϴ�.");
     }
 
     @Test
-    @DisplayName("유저 회원가입 실패 - 이미 존재하는 전화번호")
+    @DisplayName("���� ȸ������ ���� - �̹� �����ϴ� ��ȭ��ȣ")
     void createUser_exists_phone() {
 
         // given
-        AuthSignupRequest request = new AuthSignupRequest("test@test.com", "password", "홍길동", "010-0000-1111", "서울시 관악구", "20010101");
+        AuthSignupRequest request = new AuthSignupRequest("test@test.com", "password", "ȫ�浿", "010-0000-1111", "����� ���Ǳ�", "20010101");
 
         when(userRepository.existsByEmail(request.getEmail())).thenReturn(false);
         when(userRepository.existsByPhone(request.getPhone())).thenReturn(true);
@@ -101,17 +101,17 @@ class AuthServiceTest {
         // when & then
         assertThatThrownBy(() -> authService.createUser(request))
                 .isInstanceOf(CustomException.class)
-                .hasMessage("이미 존재하는 핸드폰 번호입니다.");
+                .hasMessage("�̹� �����ϴ� �ڵ��� ��ȣ�Դϴ�.");
     }
 
     @Test
-    @DisplayName("로그인 성공")
+    @DisplayName("�α��� ����")
     void login_success() {
 
         // given
         AuthLoginRequest request = new AuthLoginRequest("test@test.com", "encodedPassword");
 
-        User user = new User("test@test.com", "encodedPassword", "홍길동", "010-0000-1111", "서울시 관악구", "20010101");
+        User user = new User("test@test.com", "encodedPassword", "ȫ�浿", "010-0000-1111", "����� ���Ǳ�", "20010101");
 
         when(userRepository.findByEmail(request.getEmail())).thenReturn(Optional.of(user));
         when(passwordEncoder.matches(request.getPassword(), user.getPassword())).thenReturn(true);
@@ -127,12 +127,12 @@ class AuthServiceTest {
     }
 
     @Test
-    @DisplayName("로그인 실패 - 비밀번호 불일치")
+    @DisplayName("�α��� ���� - ��й�ȣ ����ġ")
     void login_mismatchPassword() {
 
         // given
         AuthLoginRequest request = new AuthLoginRequest("test@test.com", "wrongPassword");
-        User user = new User("test@test.com", "encodedPassword", "홍길동", "010-0000-1111", "서울시 관악구", "20010101");
+        User user = new User("test@test.com", "encodedPassword", "ȫ�浿", "010-0000-1111", "����� ���Ǳ�", "20010101");
 
         when(userRepository.findByEmail(request.getEmail())).thenReturn(Optional.of(user));
         when(passwordEncoder.matches(request.getPassword(), user.getPassword())).thenReturn(false);
@@ -140,11 +140,11 @@ class AuthServiceTest {
         // when & then
         assertThatThrownBy(() -> authService.login(request))
                 .isInstanceOf(CustomException.class)
-                .hasMessage("비밀번호가 일치하지 않습니다.");
+                .hasMessage("��й�ȣ�� ��ġ���� �ʽ��ϴ�.");
     }
 
     @Test
-    @DisplayName("로그아웃 성공 - 토큰 남은 시간만큼 블랙리스트 등록")
+    @DisplayName("�α׾ƿ� ���� - ��ū ���� �ð���ŭ ��������Ʈ ���")
     void logout() {
 
         // given
@@ -161,7 +161,7 @@ class AuthServiceTest {
     }
 
     @Test
-    @DisplayName("로그아웃 - 만료된 토큰이면 블랙리스트에 등록 안함")
+    @DisplayName("�α׾ƿ� - ����� ��ū�̸� ��������Ʈ�� ��� ����")
     void logout_expiredToken_doNothing() {
 
         // given
