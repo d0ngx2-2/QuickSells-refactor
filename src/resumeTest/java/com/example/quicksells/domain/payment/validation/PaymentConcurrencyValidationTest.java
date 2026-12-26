@@ -231,7 +231,7 @@ class PaymentConcurrencyValidationTest {
             assertAll(
                 () -> assertEquals(1, approvals(), "duplicate external approval calls must be prevented"),
                 () -> assertSingleCredit(order, AMOUNT),
-                () -> assertTrue(successful >= 1, "at least one charge must complete"),
+                () -> assertEquals(2, successful, "both the first request and its duplicate must successfully return the existing approval"),
                 () -> assertEquals(0, cancels(), "a duplicate must not cancel a successful original charge")
             );
         } finally {
