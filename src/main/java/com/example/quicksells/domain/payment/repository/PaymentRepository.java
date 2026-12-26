@@ -34,8 +34,7 @@ public interface PaymentRepository extends JpaRepository<Payment, Long> {
 
     Optional<Payment> findByOrderIdAndUserId(String orderId, Long userId);
 
-    // Serialize confirmations of the same order until the transaction commits.
-    // This intentionally holds the order row lock across the gateway call.
+    // Serializes durable claims and finalization of an individual order.
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select p from Payment p where p.orderId = :orderId and p.userId = :userId")
     Optional<Payment> findForUpdateByOrderIdAndUserId(@Param("orderId") String orderId, @Param("userId") Long userId);
