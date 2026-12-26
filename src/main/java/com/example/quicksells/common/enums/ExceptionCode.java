@@ -105,6 +105,7 @@ public enum ExceptionCode {
      * 토스 승인(confirm) 요청 자체가 실패한 경우
      * - 네트워크 오류, 인증 오류, 토스 측 검증 실패 등
      */
+    PAYMENT_RECONCILIATION_REQUIRED(HttpStatus.CONFLICT, "결제 결과를 확인 중입니다. 중복 결제하지 말고 잠시 후 다시 확인해주세요."),
     TOSS_CONFIRM_FAILED(HttpStatus.BAD_GATEWAY, "토스 결제 승인에 실패했습니다."),
     /**
      * 내부 DB 반영 실패 → 토스 cancel로 롤백 시도했는데 cancel까지 실패한 경우
