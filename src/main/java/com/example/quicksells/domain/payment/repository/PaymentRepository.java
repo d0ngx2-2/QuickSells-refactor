@@ -2,7 +2,11 @@ package com.example.quicksells.domain.payment.repository;
 
 import com.example.quicksells.common.enums.PaymentStatus;
 import com.example.quicksells.domain.payment.entity.Payment;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -29,4 +33,10 @@ public interface PaymentRepository extends JpaRepository<Payment, Long> {
     Optional<Payment> findByOrderId(String orderId);
 
     Optional<Payment> findByOrderIdAndUserId(String orderId, Long userId);
+
+    // Serialize confirmations of the same order until the transaction commits.
+    // This intentionally holds the order row lock across the gateway call.
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select p from Payment p where p.orderId = :orderId and p.userId = :userId")
+    Optional<Payment> findForUpdateByOrderIdAndUserId(@Param("orderId") String orderId, @Param("userId") Long userId);
 }
