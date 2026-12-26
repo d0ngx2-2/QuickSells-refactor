@@ -56,14 +56,14 @@ class UserServiceTest {
 
     @BeforeEach
     void setUp() {
-        authUser = new AuthUser(1L, "test@test.com", USER, "홍길동");
+        authUser = new AuthUser(1L, "test@test.com", USER, "ȫ�浿");
 
-        user = new User("test@test.com", "encodedPassword", "홍길동", "010-0000-1111", "서울시 관악구", "20010101");
+        user = new User("test@test.com", "encodedPassword", "ȫ�浿", "010-0000-1111", "����� ���Ǳ�", "20010101");
         ReflectionTestUtils.setField(user, "id", 1L);
     }
 
     @Test
-    @DisplayName("마이페이지 조회 성공")
+    @DisplayName("���������� ��ȸ ����")
     void getMyPage_success() {
 
         // given
@@ -75,15 +75,15 @@ class UserServiceTest {
         // then
         assertThat(response.getId()).isEqualTo(1L);
         assertThat(response.getEmail()).isEqualTo("test@test.com");
-        assertThat(response.getName()).isEqualTo("홍길동");
+        assertThat(response.getName()).isEqualTo("ȫ�浿");
         assertThat(response.getPhone()).isEqualTo("010-0000-1111");
-        assertThat(response.getAddress()).isEqualTo("서울시 관악구");
+        assertThat(response.getAddress()).isEqualTo("����� ���Ǳ�");
         assertThat(response.getBirth()).isEqualTo("20010101");
         assertThat(response.getRole()).isEqualTo("USER");
     }
 
     @Test
-    @DisplayName("마이페이지 조회 실패 - 사용자 조회 실패")
+    @DisplayName("���������� ��ȸ ���� - ����� ��ȸ ����")
     void getMyPage_userNotFound() {
 
         // given
@@ -92,11 +92,11 @@ class UserServiceTest {
         // when & then
         assertThatThrownBy(() -> userService.getMyPage(authUser))
                 .isInstanceOf(CustomException.class)
-                .hasMessage("사용자를 찾을 수 없습니다.");
+                .hasMessage("����ڸ� ã�� �� �����ϴ�.");
     }
 
     @Test
-    @DisplayName("내 정보 수정 실패 - 변경할 값이 없음")
+    @DisplayName("�� ���� ���� ���� - ������ ���� ����")
     void updateProfile_noUpdateFiled() {
 
         // given
@@ -107,11 +107,11 @@ class UserServiceTest {
         // when & then
         assertThatThrownBy(() -> userService.updateProfile(authUser, request))
                 .isInstanceOf(CustomException.class)
-                .hasMessage("수정할 정보가 없습니다.");
+                .hasMessage("������ ������ �����ϴ�.");
     }
 
     @Test
-    @DisplayName("내 정보 수정 성공 - 전화번호만 변경")
+    @DisplayName("�� ���� ���� ���� - ��ȭ��ȣ�� ����")
     void updateProfile_updateOnlyPhone() {
 
         // given
@@ -128,7 +128,7 @@ class UserServiceTest {
     }
 
     @Test
-    @DisplayName("전화번호 변경 안 됨 - 변경 전회번호가 기존과 동일")
+    @DisplayName("��ȭ��ȣ ���� �� �� - ���� ��ȸ��ȣ�� ������ ����")
     void updateProfile_phoneSameValue() {
 
         // given
@@ -144,11 +144,11 @@ class UserServiceTest {
     }
 
     @Test
-    @DisplayName("내 정보 수정 성공 - 주소만 변경")
+    @DisplayName("�� ���� ���� ���� - �ּҸ� ����")
     void updateProfile_updateOnlyAddress() {
 
         // given
-        UserProfileUpdateRequest request = new UserProfileUpdateRequest(null, "서울시 강남구");
+        UserProfileUpdateRequest request = new UserProfileUpdateRequest(null, "����� ������");
 
         when(userRepository.findById(authUser.getId())).thenReturn(Optional.of(user));
 
@@ -156,16 +156,16 @@ class UserServiceTest {
         UserProfileUpdateResponse response = userService.updateProfile(authUser, request);
 
         // then
-        assertThat(response.getAddress()).isEqualTo("서울시 강남구");
-        assertThat(user.getAddress()).isEqualTo("서울시 강남구");
+        assertThat(response.getAddress()).isEqualTo("����� ������");
+        assertThat(user.getAddress()).isEqualTo("����� ������");
     }
 
     @Test
-    @DisplayName("주소 변경 안 됨 - 변경 주소가 기존과 동일")
+    @DisplayName("�ּ� ���� �� �� - ���� �ּҰ� ������ ����")
     void updateProfile_addressSameValue() {
 
         // given
-        UserProfileUpdateRequest request = new UserProfileUpdateRequest(null, "서울시 관악구");
+        UserProfileUpdateRequest request = new UserProfileUpdateRequest(null, "����� ���Ǳ�");
 
         when(userRepository.findById(authUser.getId())).thenReturn(Optional.of(user));
 
@@ -173,16 +173,16 @@ class UserServiceTest {
         userService.updateProfile(authUser, request);
 
         // then
-        assertThat(user.getAddress()).isEqualTo("서울시 관악구");
+        assertThat(user.getAddress()).isEqualTo("����� ���Ǳ�");
 
     }
 
     @Test
-    @DisplayName("내 정보 수정 성공 - 전화번호, 주소 둘 다 변경")
+    @DisplayName("�� ���� ���� ���� - ��ȭ��ȣ, �ּ� �� �� ����")
     void updateProfile_updatePhoneAndAddress() {
 
         // given
-        UserProfileUpdateRequest request = new UserProfileUpdateRequest("010-1111-2222", "서울시 강남구");
+        UserProfileUpdateRequest request = new UserProfileUpdateRequest("010-1111-2222", "����� ������");
 
         when(userRepository.findById(authUser.getId())).thenReturn(Optional.of(user));
 
@@ -191,13 +191,13 @@ class UserServiceTest {
 
         // then
         assertThat(response.getPhone()).isEqualTo("010-1111-2222");
-        assertThat(response.getAddress()).isEqualTo("서울시 강남구");
+        assertThat(response.getAddress()).isEqualTo("����� ������");
         assertThat(user.getPhone()).isEqualTo("010-1111-2222");
-        assertThat(user.getAddress()).isEqualTo("서울시 강남구");
+        assertThat(user.getAddress()).isEqualTo("����� ������");
     }
 
     @Test
-    @DisplayName("내 정보 수정 실패 - 이미 존재하는 전화번호")
+    @DisplayName("�� ���� ���� ���� - �̹� �����ϴ� ��ȭ��ȣ")
     void updateProfile_phoneAlreadyExists() {
 
         // given
@@ -209,11 +209,11 @@ class UserServiceTest {
         // when & then
         assertThatThrownBy(() -> userService.updateProfile(authUser, request))
                 .isInstanceOf(CustomException.class)
-                .hasMessage("이미 존재하는 핸드폰 번호입니다.");
+                .hasMessage("�̹� �����ϴ� �ڵ��� ��ȣ�Դϴ�.");
     }
 
     @Test
-    @DisplayName("비밀번호 변경 실패 - 현재 비밀번호 불일치")
+    @DisplayName("��й�ȣ ���� ���� - ���� ��й�ȣ ����ġ")
     void updatePassword_wrongCurrentPassword() {
 
         // given
@@ -225,11 +225,11 @@ class UserServiceTest {
         // when & then
         assertThatThrownBy(() -> userService.updatePassword(authUser, request))
                 .isInstanceOf(CustomException.class)
-                .hasMessage("현재 비밀번호가 일치하지 않습니다.");
+                .hasMessage("���� ��й�ȣ�� ��ġ���� �ʽ��ϴ�.");
     }
 
     @Test
-    @DisplayName("비밀번호 변경 실패 - 이전 비밀번호와 동일")
+    @DisplayName("��й�ȣ ���� ���� - ���� ��й�ȣ�� ����")
     void updatePassword_sameAsOldPassword() {
 
         // given
@@ -242,11 +242,11 @@ class UserServiceTest {
         // when & then
         assertThatThrownBy(() -> userService.updatePassword(authUser, request))
                 .isInstanceOf(CustomException.class)
-                .hasMessage("이전 비밀번호와 동일합니다.");
+                .hasMessage("���� ��й�ȣ�� �����մϴ�.");
     }
 
     @Test
-    @DisplayName("비밀번호 변경 성공")
+    @DisplayName("��й�ȣ ���� ����")
     void updatePassword_success() {
 
         // given
@@ -266,7 +266,7 @@ class UserServiceTest {
     }
 
     @Test
-    @DisplayName("회원 탈퇴 성공")
+    @DisplayName("ȸ�� Ż�� ����")
     void delete_success() {
 
         // given
@@ -282,7 +282,7 @@ class UserServiceTest {
     }
 
     @Test
-    @DisplayName("회원 탈퇴시 토큰 블랙리스트에 등록 성공")
+    @DisplayName("ȸ�� Ż��� ��ū ��������Ʈ�� ��� ����")
     void delete_tokenBlackList_success() {
 
         // given
@@ -300,12 +300,12 @@ class UserServiceTest {
     }
 
     @Test
-    @DisplayName("관리자 유저 전체 조회 성공")
+    @DisplayName("������ ���� ��ü ��ȸ ����")
     void getAllUsers_success() {
 
         // given
-        User user1 = new User("test@test.com", "encodedPassword", "홍길동", "010-0000-1111", "서울시 관악구", "20010101");
-        User user2 = new User("test1@test.com", "encodedPassword", "배추도사", "010-0000-2222", "서울시 관악구", "20010102");
+        User user1 = new User("test@test.com", "encodedPassword", "ȫ�浿", "010-0000-1111", "����� ���Ǳ�", "20010101");
+        User user2 = new User("test1@test.com", "encodedPassword", "���ߵ���", "010-0000-2222", "����� ���Ǳ�", "20010102");
         List<User> userList = Arrays.asList(user1, user2);
 
         Pageable pageable = PageRequest.of(0, 20, Sort.by(Sort.Direction.DESC, "createdAt"));
@@ -322,7 +322,7 @@ class UserServiceTest {
     }
 
     @Test
-    @DisplayName("관리자 유저 권한 변경 성공")
+    @DisplayName("������ ���� ���� ���� ����")
     void updateRole_success() {
 
         // given
