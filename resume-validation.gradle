@@ -1,0 +1,28 @@
+// Isolated test source set. Existing unit tests and production build stay unchanged.
+sourceSets {
+    resumeTest {
+        java.srcDir 'src/resumeTest/java'
+        resources.srcDir 'src/resumeTest/resources'
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+configurations {
+    resumeTestImplementation.extendsFrom testImplementation
+    resumeTestRuntimeOnly.extendsFrom testRuntimeOnly, runtimeOnly
+    resumeTestCompileOnly.extendsFrom compileOnly
+}
+tasks.register('resumeTest', Test) {
+    description = 'Run the isolated payment database and concurrent-user validation'
+    group = 'verification'
+    testClassesDirs = sourceSets.resumeTest.output.classesDirs
+    classpath = sourceSets.resumeTest.runtimeClasspath
+    useJUnitPlatform()
+    maxParallelForks = 1
+    maxHeapSize = '1024m'
+    testLogging {
+        events 'passed', 'failed', 'skipped', 'standardOut'
+        showStandardStreams = true
+        exceptionFormat 'full'
+    }
+}
