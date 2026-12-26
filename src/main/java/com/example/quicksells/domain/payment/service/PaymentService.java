@@ -43,7 +43,7 @@ public class PaymentService {
 
     @Transactional
     public PaymentConfirmResponse confirm(Long userId, PaymentConfirmRequest request) {
-        Payment payment = paymentRepository.findByOrderIdAndUserId(request.getOrderId(), userId)
+        Payment payment = paymentRepository.findForUpdateByOrderIdAndUserId(request.getOrderId(), userId)
                 .orElseThrow(() -> new CustomException(ExceptionCode.NOT_FOUND_PAYMENT));
 
         validateConfirmAmount(payment, request);
