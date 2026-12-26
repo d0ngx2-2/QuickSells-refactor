@@ -1,0 +1,51 @@
+name: Isolated payment validation
+
+on:
+  push:
+    branches:
+      - test/payment-concurrency-validation
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ${{ secrets.QUICKSELLS_RESUME_DB_ROOT_PASSWORD }}
+          MYSQL_DATABASE: quicksells_resume
+          MYSQL_USER: resume_test
+          MYSQL_PASSWORD: ${{ secrets.QUICKSELLS_RESUME_DB_PASSWORD }}
+        ports:
+          - 33067:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -p[REDACTED-HISTORICAL-CREDENTIAL]"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Run isolated tests using Java 17 and disposable MySQL
+        run: |
+          chmod +x gradlew
+          printf "\napply from: 'resume-validation.gradle'\n" >> build.gradle
+          ./gradlew resumeTest --no-daemon --console=plain
+      - name: Preserve test reports on success or failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: payment-validation-results
+          path: |
+            build/test-results/resumeTest/
+            build/reports/tests/resumeTest/
+          if-no-files-found: warn
