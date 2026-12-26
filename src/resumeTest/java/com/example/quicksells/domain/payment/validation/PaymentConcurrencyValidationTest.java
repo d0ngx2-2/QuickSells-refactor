@@ -11,6 +11,8 @@ import com.example.quicksells.domain.payment.service.PaymentService;
 import com.example.quicksells.domain.payment.service.PointLedgerService;
 import com.example.quicksells.domain.payment.service.PointWalletService;
 import com.example.quicksells.domain.payment.toss.TossConfirmResponse;
+import com.example.quicksells.domain.payment.toss.TossConfirmRequest;
+import com.example.quicksells.domain.payment.toss.TossCancelResponse;
 import com.example.quicksells.domain.payment.toss.TossPaymentsClient;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -139,14 +141,14 @@ class PaymentConcurrencyValidationTest {
         return mockingDetails(gateway).getInvocations().stream().filter(i -> i.getMethod().getName().equals("cancel")).count();
     }
 
-    private TossConfirmResponse fakeResponse() {
-        return new TossConfirmResponse("fake", "fake", AMOUNT, "DONE");
+    private TossConfirmResponse successfulGatewayResponse(TossConfirmRequest request) {
+        return new TossConfirmResponse(request.getPaymentKey(), request.getOrderId(), request.getAmount(), "DONE");
     }
 
     @Test
     void sequentialRetryCreditsOnlyOnce() {
         var order = prepare(1, AMOUNT);
-        when(gateway.confirm(any())).thenReturn(fakeResponse());
+        when(gateway.confirm(any())).thenAnswer(invocation -> successfulGatewayResponse(invocation.getArgument(0)));
         service.confirm(order.userId(), order.request());
         service.confirm(order.userId(), order.request());
         System.out.printf("VALIDATION sequential requests=2 gatewayApprovals=%d ledgerRows=%d balance=%d%n",
@@ -184,7 +186,7 @@ class PaymentConcurrencyValidationTest {
     @Test
     void databaseWriteFailureAfterApprovalCancelsAndRollsBack() {
         var order = prepare(1, 12_000);
-        when(gateway.confirm(any())).thenReturn(fakeResponse());
+        when(gateway.confirm(any())).thenAnswer(invocation -> successfulGatewayResponse(invocation.getArgument(0)));
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
         // Force an actual MySQL insert failure only in this isolated database.
         jdbc.execute("ALTER TABLE point_transactions ADD CONSTRAINT resume_reject_12000 CHECK (amount <> 12000)");
@@ -210,7 +212,7 @@ class PaymentConcurrencyValidationTest {
         when(gateway.confirm(any())).thenAnswer(invocation -> {
             bothEntered.countDown();
             bothEntered.await(2, TimeUnit.SECONDS);
-            return fakeResponse();
+            return successfulGatewayResponse(invocation.getArgument(0));
         });
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
@@ -259,7 +261,7 @@ class PaymentConcurrencyValidationTest {
         // Simulate a small fixed gateway wait; not real network response time.
         when(gateway.confirm(any())).thenAnswer(invocation -> {
             Thread.sleep(20);
-            return fakeResponse();
+            return successfulGatewayResponse(invocation.getArgument(0));
         });
         ExecutorService pool = Executors.newFixedThreadPool(users);
         CountDownLatch ready = new CountDownLatch(users);
@@ -307,4 +309,316 @@ class PaymentConcurrencyValidationTest {
             pool.shutdownNow();
         }
     }
+
+    // Additional stress and failure-injection tests. No real payments or credentials.
+    private Order prepareAnotherOrder(long user, int amount) {
+        var payment = payments.saveAndFlush(new Payment(user, UUID.randomUUID().toString(), amount));
+        return new Order(user, payment.getId(),
+            new PaymentConfirmRequest("fake-" + payment.getOrderId(), payment.getOrderId(), amount));
+    }
+
+    private List<Outcome> releaseTogether(List<Order> requests, int workers) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        CountDownLatch ready = new CountDownLatch(Math.min(workers, requests.size()));
+        CountDownLatch start = new CountDownLatch(1);
+        try {
+            List<Future<Outcome>> futures = new ArrayList<>();
+            for (Order request : requests) {
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    return confirmOnce(request);
+                }));
+            }
+            assertTrue(ready.await(60, TimeUnit.SECONDS), "workers ready");
+            start.countDown();
+            List<Outcome> outcomes = new ArrayList<>();
+            for (var future : futures) outcomes.add(future.get(180, TimeUnit.SECONDS));
+            return outcomes;
+        } finally {
+            start.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    private void simulateNormalGateway() {
+        when(gateway.confirm(any())).thenAnswer(invocation -> {
+            Thread.sleep(20);
+            return successfulGatewayResponse(invocation.getArgument(0));
+        });
+    }
+
+    @ParameterizedTest(name = "one order, {0} simultaneous identical requests")
+    @ValueSource(ints = {10, 50, 100, 200})
+    void manyConcurrentDuplicatesOfOneOrder(int requests) throws Exception {
+        Order order = prepare(1, AMOUNT);
+        simulateNormalGateway();
+        long start = System.nanoTime();
+        var outcomes = releaseTogether(Collections.nCopies(requests, order), requests);
+        long ok = outcomes.stream().filter(Outcome::ok).count();
+        var errors = outcomes.stream().filter(o -> !o.ok()).map(Outcome::error)
+            .collect(Collectors.groupingBy(s -> s, Collectors.counting()));
+        long balance = wallets.findById(1L).orElseThrow().getAvailableBalance();
+        double elapsed = (System.nanoTime() - start) / 1_000_000_000.0;
+        System.out.printf(Locale.ROOT,
+            "EXTENDED single-order duplicates=%d successful=%d providerApprovals=%d ledgerRows=%d balance=%d cancels=%d elapsedSeconds=%.3f errors=%s%n",
+            requests, ok, approvals(), ledger.count(), balance, cancels(), elapsed, errors);
+        assertAll(
+            () -> assertEquals(requests, ok),
+            () -> assertEquals(1L, approvals()),
+            () -> assertEquals(0L, cancels()),
+            () -> assertSingleCredit(order, AMOUNT)
+        );
+    }
+
+    @ParameterizedTest(name = "{0} virtual users, five requests per order, bounded concurrency")
+    @ValueSource(ints = {100, 200})
+    void multipleDuplicateRequestsPerUserUnderLoad(int users) throws Exception {
+        List<Order> orders = new ArrayList<>();
+        List<Order> requests = new ArrayList<>();
+        for (long user = 1; user <= users; user++) {
+            Order order = prepare(user, AMOUNT);
+            orders.add(order);
+            requests.addAll(Collections.nCopies(5, order));
+        }
+        // Interleave all five copies per user. At most 'users' worker calls are in flight.
+        Collections.shuffle(requests, new Random(20261226L));
+        simulateNormalGateway();
+        long start = System.nanoTime();
+        List<Outcome> outcomes = releaseTogether(requests, users);
+        long ok = outcomes.stream().filter(Outcome::ok).count();
+        var errors = outcomes.stream().filter(o -> !o.ok()).map(Outcome::error)
+            .collect(Collectors.groupingBy(s -> s, Collectors.counting()));
+        var byUser = ledger.findAll().stream().collect(Collectors.groupingBy(row -> row.getUserId()));
+        var balances = wallets.findAll().stream().collect(Collectors.toMap(PointWallet::getUserId, PointWallet::getAvailableBalance));
+        long mismatches = orders.stream().filter(order -> {
+            var rows = byUser.getOrDefault(order.userId(), List.of());
+            return !Objects.equals(balances.get(order.userId()), (long) AMOUNT)
+                || rows.size() != 1
+                || !Objects.equals(rows.get(0).getPaymentId(), order.paymentId())
+                || !Objects.equals(rows.get(0).getAmount(), (long) AMOUNT);
+        }).count();
+        long approved = payments.findAll().stream().filter(p -> p.getPaymentStatus() == PaymentStatus.APPROVED).count();
+        double elapsed = (System.nanoTime() - start) / 1_000_000_000.0;
+        double average = outcomes.stream().mapToLong(Outcome::elapsedNanos).average().orElse(0) / 1_000_000_000.0;
+        System.out.printf(Locale.ROOT,
+            "EXTENDED multi-user users=%d requests=%d workerLimit=%d successful=%d approvedOrders=%d providerApprovals=%d ledgerRows=%d balanceMismatches=%d cancels=%d elapsedSeconds=%.3f meanRequestSeconds=%.3f errors=%s%n",
+            users, requests.size(), users, ok, approved, approvals(), ledger.count(), mismatches, cancels(), elapsed, average, errors);
+        assertAll(
+            () -> assertEquals((long) requests.size(), ok),
+            () -> assertEquals(users, approved),
+            () -> assertEquals(users, approvals()),
+            () -> assertEquals(users, ledger.count()),
+            () -> assertEquals(0L, mismatches),
+            () -> assertEquals(0L, cancels())
+        );
+    }
+
+    @Test
+    void retryAfterDefiniteGatewayRejectionCanSucceedExactlyOnce() {
+        Order order = prepare(1, AMOUNT);
+        java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
+        when(gateway.confirm(any())).thenAnswer(invocation -> {
+            if (attempts.incrementAndGet() == 1) throw new IllegalStateException("definite rejection, no charge");
+            return successfulGatewayResponse(invocation.getArgument(0));
+        });
+        Outcome first = confirmOnce(order);
+        Outcome second = confirmOnce(order);
+        Outcome third = confirmOnce(order);
+        System.out.printf("EXTENDED definite-rejection-retry results=%s,%s,%s providerCalls=%d successfulProviderApprovals=%d ledgerRows=%d balance=%d%n",
+            first.ok(), second.ok(), third.ok(), approvals(), attempts.get() - 1, ledger.count(),
+            wallets.findById(1L).orElseThrow().getAvailableBalance());
+        assertAll(
+            () -> assertFalse(first.ok()),
+            () -> assertTrue(second.ok()),
+            () -> assertTrue(third.ok()),
+            () -> assertEquals(2L, approvals()),
+            () -> assertEquals(0L, cancels()),
+            () -> assertSingleCredit(order, AMOUNT)
+        );
+    }
+
+    @Test
+    void tenDifferentOrdersOnSameWalletMustKeepProviderAndDatabaseConsistent() throws Exception {
+        int count = 10;
+        wallets.saveAndFlush(new PointWallet(1L));
+        List<Order> orders = new ArrayList<>();
+        for (int i = 0; i < count; i++) orders.add(prepareAnotherOrder(1, AMOUNT));
+        Set<String> activeProviderKeys = ConcurrentHashMap.newKeySet();
+        CountDownLatch allAtGateway = new CountDownLatch(count);
+        when(gateway.confirm(any())).thenAnswer(invocation -> {
+            TossConfirmRequest request = invocation.getArgument(0);
+            activeProviderKeys.add(request.getPaymentKey());
+            allAtGateway.countDown();
+            if (!allAtGateway.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("test barrier incomplete");
+            return successfulGatewayResponse(request);
+        });
+        when(gateway.cancel(anyString(), anyString())).thenAnswer(invocation -> {
+            String key = invocation.getArgument(0);
+            activeProviderKeys.remove(key);
+            return new TossCancelResponse(key, "CANCELED");
+        });
+        List<Outcome> outcomes = releaseTogether(orders, count);
+        long success = outcomes.stream().filter(Outcome::ok).count();
+        var approvedPayments = payments.findAll().stream()
+            .filter(p -> p.getPaymentStatus() == PaymentStatus.APPROVED).toList();
+        Set<String> internalKeys = approvedPayments.stream().map(Payment::getPaymentKey).collect(Collectors.toSet());
+        long ledgerAmount = ledger.findAll().stream().mapToLong(row -> row.getAmount()).sum();
+        long balance = wallets.findById(1L).orElseThrow().getAvailableBalance();
+        var unmatched = new HashSet<>(activeProviderKeys);
+        unmatched.removeAll(internalKeys);
+        var missing = new HashSet<>(internalKeys);
+        missing.removeAll(activeProviderKeys);
+        var errors = outcomes.stream().filter(o -> !o.ok()).map(Outcome::error)
+            .collect(Collectors.groupingBy(s -> s, Collectors.counting()));
+        System.out.printf("EXTENDED same-wallet differentOrders=%d successful=%d providerCalls=%d cancelCalls=%d activeProviderApprovals=%d approvedOrders=%d ledgerRows=%d balance=%d ledgerSum=%d externalOnly=%d internalOnly=%d errors=%s%n",
+            count, success, approvals(), cancels(), activeProviderKeys.size(), internalKeys.size(), ledger.count(),
+            balance, ledgerAmount, unmatched.size(), missing.size(), errors);
+        assertAll(
+            () -> assertEquals(0L, allAtGateway.getCount(), "all 10 approvals reached the simulated provider"),
+            () -> assertEquals(ledgerAmount, balance, "internal wallet/ledger consistency"),
+            () -> assertEquals(approvedPayments.size(), ledger.count(), "one credit for each internal approval"),
+            () -> assertEquals(internalKeys, activeProviderKeys, "every active provider approval must match an internal approved payment")
+        );
+    }
+
+    @Test
+    void approvedOrderWithDifferentPaymentKeyMustNotBeAcceptedAsIdenticalRetry() {
+        Order order = prepare(1, AMOUNT);
+        simulateNormalGateway();
+        assertTrue(confirmOnce(order).ok());
+        Order altered = new Order(order.userId(), order.paymentId(),
+            new PaymentConfirmRequest("different-key", order.request().getOrderId(), AMOUNT));
+        Outcome reply = confirmOnce(altered);
+        System.out.printf("EXTENDED changed-key accepted=%s providerCalls=%d ledgerRows=%d balance=%d%n",
+            reply.ok(), approvals(), ledger.count(), wallets.findById(1L).orElseThrow().getAvailableBalance());
+        assertAll(
+            () -> assertFalse(reply.ok(), "same order and amount with a different payment key is not an identical retry"),
+            () -> assertEquals(1L, approvals()),
+            () -> assertSingleCredit(order, AMOUNT)
+        );
+    }
+
+    @Test
+    void knownPaymentKeyFromAnotherOrderMustNotReachGatewayAgain() {
+        Order original = prepare(1, AMOUNT);
+        Order other = prepare(2, AMOUNT);
+        // A permissive mock returns the original approval if the same key is reused.
+        Set<String> activeProviderKeys = ConcurrentHashMap.newKeySet();
+        when(gateway.confirm(any())).thenAnswer(invocation -> {
+            TossConfirmRequest request = invocation.getArgument(0);
+            activeProviderKeys.add(request.getPaymentKey());
+            return new TossConfirmResponse(original.request().getPaymentKey(), original.request().getOrderId(), AMOUNT, "DONE");
+        });
+        when(gateway.cancel(anyString(), anyString())).thenAnswer(invocation -> {
+            String key = invocation.getArgument(0);
+            activeProviderKeys.remove(key);
+            return new TossCancelResponse(key, "CANCELED");
+        });
+        assertTrue(confirmOnce(original).ok());
+        Order reused = new Order(other.userId(), other.paymentId(),
+            new PaymentConfirmRequest(original.request().getPaymentKey(), other.request().getOrderId(), AMOUNT));
+        Outcome outcome = confirmOnce(reused);
+        long otherBalance = wallets.findById(2L).orElseThrow().getAvailableBalance();
+        long originalBalance = wallets.findById(1L).orElseThrow().getAvailableBalance();
+        System.out.printf("EXTENDED reused-key accepted=%s providerCalls=%d cancelCalls=%d originalApprovalActive=%s ledgerRows=%d originalBalance=%d otherBalance=%d error=%s%n",
+            outcome.ok(), approvals(), cancels(), activeProviderKeys.contains(original.request().getPaymentKey()),
+            ledger.count(), originalBalance, otherBalance, outcome.error());
+        assertAll(
+            () -> assertFalse(outcome.ok()),
+            () -> assertEquals(1L, approvals(), "a known key owned by another order must be rejected before contacting provider"),
+            () -> assertEquals(0L, cancels(), "must not cancel original approval when another order reuses its key"),
+            () -> assertTrue(activeProviderKeys.contains(original.request().getPaymentKey())),
+            () -> assertEquals(0L, otherBalance),
+            () -> assertSingleCredit(original, AMOUNT)
+        );
+    }
+
+    @ParameterizedTest(name = "mismatched provider {0}")
+    @ValueSource(strings = {"amount", "order", "key", "status"})
+    void invalidGatewayResponseMustNotCreditPoints(String mismatch) {
+        Order order = prepare(1, AMOUNT);
+        String returnedKey = mismatch.equals("key") ? "wrong-key" : order.request().getPaymentKey();
+        String returnedOrder = mismatch.equals("order") ? "wrong-order" : order.request().getOrderId();
+        int returnedAmount = mismatch.equals("amount") ? AMOUNT + 1 : AMOUNT;
+        String status = mismatch.equals("status") ? "CANCELED" : "DONE";
+        when(gateway.confirm(any())).thenReturn(new TossConfirmResponse(returnedKey, returnedOrder, returnedAmount, status));
+        Outcome result = confirmOnce(order);
+        long balance = wallets.findById(1L).orElseThrow().getAvailableBalance();
+        PaymentStatus internalStatus = payments.findById(order.paymentId()).orElseThrow().getPaymentStatus();
+        System.out.printf("EXTENDED provider-response mismatch=%s accepted=%s ledgerRows=%d balance=%d internalStatus=%s%n",
+            mismatch, result.ok(), ledger.count(), balance, internalStatus);
+        assertAll(
+            () -> assertFalse(result.ok(), "inconsistent provider response must not be accepted"),
+            () -> assertEquals(0L, ledger.count()),
+            () -> assertEquals(0L, balance),
+            () -> assertNotEquals(PaymentStatus.APPROVED, internalStatus)
+        );
+    }
+
+    @Test
+    void lostGatewayApprovalResponseMustLeaveRecoverableState() {
+        Order order = prepare(1, AMOUNT);
+        Set<String> externalActive = ConcurrentHashMap.newKeySet();
+        when(gateway.confirm(any())).thenAnswer(invocation -> {
+            TossConfirmRequest req = invocation.getArgument(0);
+            if (externalActive.add(req.getPaymentKey())) {
+                throw new IllegalStateException("simulated provider approved but response was lost");
+            }
+            throw new IllegalStateException("simulated provider reports already approved");
+        });
+        when(gateway.cancel(anyString(), anyString())).thenAnswer(invocation -> {
+            String key = invocation.getArgument(0);
+            externalActive.remove(key);
+            return new TossCancelResponse(key, "CANCELED");
+        });
+        Outcome first = confirmOnce(order);
+        Outcome second = confirmOnce(order);
+        Payment persisted = payments.findById(order.paymentId()).orElseThrow();
+        long balance = wallets.findById(1L).orElseThrow().getAvailableBalance();
+        boolean unresolved = externalActive.contains(order.request().getPaymentKey())
+            && persisted.getPaymentStatus() == PaymentStatus.READY && persisted.getFailReason() == null;
+        System.out.printf("EXTENDED lost-response firstSuccess=%s retrySuccess=%s providerCalls=%d activeProviderApprovals=%d cancelCalls=%d internalStatus=%s ledgerRows=%d balance=%d recoverableRecord=%s%n",
+            first.ok(), second.ok(), approvals(), externalActive.size(), cancels(), persisted.getPaymentStatus(),
+            ledger.count(), balance, !unresolved);
+        assertAll(
+            () -> assertFalse(unresolved, "unmatched external approval must be reconciled, canceled or durably flagged for recovery"),
+            () -> assertTrue(balance == 0L || balance == AMOUNT, "must not double credit")
+        );
+    }
+
+    @Test
+    void failedCancellationMustNotLeaveExternalApprovalWithoutRecoveryRecord() {
+        Order order = prepare(1, 12_000);
+        Set<String> externalActive = ConcurrentHashMap.newKeySet();
+        when(gateway.confirm(any())).thenAnswer(invocation -> {
+            TossConfirmRequest request = invocation.getArgument(0);
+            externalActive.add(request.getPaymentKey());
+            return successfulGatewayResponse(request);
+        });
+        when(gateway.cancel(anyString(), anyString())).thenThrow(new IllegalStateException("simulated cancellation failure"));
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        jdbc.execute("ALTER TABLE point_transactions ADD CONSTRAINT resume_reject_12000 CHECK (amount <> 12000)");
+        try {
+            Outcome outcome = confirmOnce(order);
+            Payment persisted = payments.findById(order.paymentId()).orElseThrow();
+            long balance = wallets.findById(1L).orElseThrow().getAvailableBalance();
+            boolean unresolved = externalActive.contains(order.request().getPaymentKey())
+                && persisted.getPaymentStatus() == PaymentStatus.READY && persisted.getFailReason() == null;
+            System.out.printf("EXTENDED cancellation-failure successful=%s providerCalls=%d cancelCalls=%d activeProviderApprovals=%d internalStatus=%s ledgerRows=%d balance=%d recoverableRecord=%s%n",
+                outcome.ok(), approvals(), cancels(), externalActive.size(), persisted.getPaymentStatus(),
+                ledger.count(), balance, !unresolved);
+            assertAll(
+                () -> assertFalse(outcome.ok()),
+                () -> assertEquals(1L, approvals()),
+                () -> assertEquals(1L, cancels()),
+                () -> assertEquals(0L, ledger.count()),
+                () -> assertEquals(0L, balance),
+                () -> assertFalse(unresolved, "failed compensation must leave a durable recovery record")
+            );
+        } finally {
+            jdbc.execute("ALTER TABLE point_transactions DROP CHECK resume_reject_12000");
+        }
+    }
+
 }
