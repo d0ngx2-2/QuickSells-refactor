@@ -173,7 +173,7 @@ class PaymentConcurrencyValidationTest {
     @Test
     void gatewayFailureLeavesNoCredit() {
         var order = prepare(1, AMOUNT);
-        when(gateway.confirm(any())).thenThrow(new IllegalStateException("simulated approval failure"));
+        when(gateway.confirm(any())).thenThrow(new TossPaymentsClient.DefiniteRejectionException("REJECT_CARD_COMPANY"));
         assertThrows(RuntimeException.class, () -> service.confirm(order.userId(), order.request()));
         assertEquals(PaymentStatus.READY, payments.findById(order.paymentId()).orElseThrow().getPaymentStatus());
         assertEquals(0L, wallets.findById(1L).orElseThrow().getAvailableBalance());
@@ -188,6 +188,7 @@ class PaymentConcurrencyValidationTest {
         var order = prepare(1, 12_000);
         when(gateway.confirm(any())).thenAnswer(invocation -> successfulGatewayResponse(invocation.getArgument(0)));
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        when(gateway.cancel(anyString(), anyString())).thenAnswer(invocation -> new TossCancelResponse(invocation.getArgument(0), "CANCELED"));
         // Force an actual MySQL insert failure only in this isolated database.
         jdbc.execute("ALTER TABLE point_transactions ADD CONSTRAINT resume_reject_12000 CHECK (amount <> 12000)");
         try {
@@ -419,7 +420,7 @@ class PaymentConcurrencyValidationTest {
         Order order = prepare(1, AMOUNT);
         java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
         when(gateway.confirm(any())).thenAnswer(invocation -> {
-            if (attempts.incrementAndGet() == 1) throw new IllegalStateException("definite rejection, no charge");
+            if (attempts.incrementAndGet() == 1) throw new TossPaymentsClient.DefiniteRejectionException("REJECT_CARD_COMPANY");
             return successfulGatewayResponse(invocation.getArgument(0));
         });
         Outcome first = confirmOnce(order);
@@ -476,6 +477,10 @@ class PaymentConcurrencyValidationTest {
             balance, ledgerAmount, unmatched.size(), missing.size(), errors);
         assertAll(
             () -> assertEquals(0L, allAtGateway.getCount(), "all 10 approvals reached the simulated provider"),
+            () -> assertEquals(count, success, "all valid orders must succeed"),
+            () -> assertEquals(count, approvedPayments.size()),
+            () -> assertEquals((long) count * AMOUNT, balance),
+            () -> assertEquals(0L, cancels()),
             () -> assertEquals(ledgerAmount, balance, "internal wallet/ledger consistency"),
             () -> assertEquals(approvedPayments.size(), ledger.count(), "one credit for each internal approval"),
             () -> assertEquals(internalKeys, activeProviderKeys, "every active provider approval must match an internal approved payment")
@@ -583,6 +588,9 @@ class PaymentConcurrencyValidationTest {
             ledger.count(), balance, !unresolved);
         assertAll(
             () -> assertFalse(unresolved, "unmatched external approval must be reconciled, canceled or durably flagged for recovery"),
+            () -> assertEquals(PaymentStatus.RECONCILIATION_REQUIRED, persisted.getPaymentStatus()),
+            () -> assertEquals(order.request().getPaymentKey(), persisted.getPaymentKey()),
+            () -> assertEquals(1L, approvals(), "no blind second approval"),
             () -> assertTrue(balance == 0L || balance == AMOUNT, "must not double credit")
         );
     }
@@ -614,11 +622,103 @@ class PaymentConcurrencyValidationTest {
                 () -> assertEquals(1L, cancels()),
                 () -> assertEquals(0L, ledger.count()),
                 () -> assertEquals(0L, balance),
-                () -> assertFalse(unresolved, "failed compensation must leave a durable recovery record")
+                () -> assertFalse(unresolved, "failed compensation must leave a durable recovery record"),
+                () -> assertEquals(PaymentStatus.CANCELLATION_REQUIRED, persisted.getPaymentStatus()),
+                () -> assertEquals(order.request().getPaymentKey(), persisted.getPaymentKey())
             );
         } finally {
             jdbc.execute("ALTER TABLE point_transactions DROP CHECK resume_reject_12000");
         }
     }
 
+
+    @Test
+    void lostApprovedResponseCanBeReconciledWithoutSecondApproval() {
+        Order order = prepare(1, AMOUNT);
+        when(gateway.confirm(any())).thenThrow(new IllegalStateException("provider approved but response lost"));
+        when(gateway.getPayment(order.request().getPaymentKey())).thenReturn(new TossConfirmResponse(
+                order.request().getPaymentKey(), order.request().getOrderId(), AMOUNT, "DONE"));
+        assertFalse(confirmOnce(order).ok());
+        Payment pending = payments.findById(order.paymentId()).orElseThrow();
+        assertEquals(PaymentStatus.RECONCILIATION_REQUIRED, pending.getPaymentStatus());
+        assertEquals(order.request().getPaymentKey(), pending.getPaymentKey());
+        assertEquals(0L, ledger.count());
+        assertTrue(confirmOnce(order).ok());
+        assertTrue(confirmOnce(order).ok());
+        assertSingleCredit(order, AMOUNT);
+        assertEquals(1L, approvals());
+        assertEquals(0L, cancels());
+        verify(gateway, times(1)).getPayment(order.request().getPaymentKey());
+        System.out.printf("RECOVERY lost-response-reconciled requests=3 approvals=%d lookups=1 ledgerRows=%d balance=%d status=APPROVED%n",
+                approvals(), ledger.count(), wallets.findById(1L).orElseThrow().getAvailableBalance());
+    }
+
+    @Test
+    void failedCancellationCanBeRetriedUsingProviderLookup() {
+        Order order = prepare(1, 12_000);
+        Set<String> externalActive = ConcurrentHashMap.newKeySet();
+        when(gateway.confirm(any())).thenAnswer(invocation -> {
+            TossConfirmRequest req = invocation.getArgument(0);
+            externalActive.add(req.getPaymentKey());
+            return successfulGatewayResponse(req);
+        });
+        when(gateway.cancel(anyString(), anyString()))
+                .thenThrow(new IllegalStateException("first cancel failed"))
+                .thenAnswer(invocation -> {
+                    String key = invocation.getArgument(0);
+                    externalActive.remove(key);
+                    return new TossCancelResponse(key, "CANCELED");
+                });
+        when(gateway.getPayment(order.request().getPaymentKey())).thenReturn(new TossConfirmResponse(
+                order.request().getPaymentKey(), order.request().getOrderId(), 12_000, "DONE"));
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        jdbc.execute("ALTER TABLE point_transactions ADD CONSTRAINT resume_reject_12000 CHECK (amount <> 12000)");
+        try {
+            assertFalse(confirmOnce(order).ok());
+            assertEquals(PaymentStatus.CANCELLATION_REQUIRED, payments.findById(order.paymentId()).orElseThrow().getPaymentStatus());
+            assertEquals(1, externalActive.size());
+            assertEquals(PaymentStatus.READY, service.reconcilePending(order.userId(), order.request().getOrderId()));
+            assertTrue(externalActive.isEmpty());
+            assertEquals(1L, approvals());
+            assertEquals(2L, cancels());
+            assertEquals(0L, ledger.count());
+            assertEquals(0L, wallets.findById(1L).orElseThrow().getAvailableBalance());
+            verify(gateway, times(1)).getPayment(order.request().getPaymentKey());
+            System.out.printf("RECOVERY retry-cancel approvals=%d cancelCalls=%d activeProviderApprovals=%d ledgerRows=%d balance=0 status=READY%n",
+                    approvals(), cancels(), externalActive.size(), ledger.count());
+        } finally {
+            jdbc.execute("ALTER TABLE point_transactions DROP CHECK resume_reject_12000");
+        }
+    }
+
+    @Test
+    void staleProcessingCanRecoverAfterInterruptedProcess() {
+        Order order = prepare(1, AMOUNT);
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        jdbc.update("UPDATE payments SET payment_status='PROCESSING', payment_key=?, processing_started_at=DATE_SUB(NOW(), INTERVAL 3 MINUTE) WHERE id=?",
+                order.request().getPaymentKey(), order.paymentId());
+        when(gateway.getPayment(order.request().getPaymentKey())).thenReturn(new TossConfirmResponse(
+                order.request().getPaymentKey(), order.request().getOrderId(), AMOUNT, "DONE"));
+        assertTrue(confirmOnce(order).ok());
+        assertSingleCredit(order, AMOUNT);
+        assertEquals(0L, approvals());
+        verify(gateway, times(1)).getPayment(order.request().getPaymentKey());
+        System.out.printf("RECOVERY stale-processing approvals=%d lookups=1 ledgerRows=%d balance=%d status=APPROVED%n",
+                approvals(), ledger.count(), wallets.findById(1L).orElseThrow().getAvailableBalance());
+    }
+
+    @Test
+    void concurrentFirstWalletCreationKeepsEveryOrder() throws Exception {
+        List<Order> orders = new ArrayList<>();
+        for (int i = 0; i < 10; i++) orders.add(prepareAnotherOrder(1, AMOUNT));
+        simulateNormalGateway();
+        List<Outcome> outcomes = releaseTogether(orders, 10);
+        assertEquals(10L, outcomes.stream().filter(Outcome::ok).count());
+        assertEquals(10L, approvals());
+        assertEquals(10L, ledger.count());
+        assertEquals(100_000L, wallets.findById(1L).orElseThrow().getAvailableBalance());
+        assertEquals(0L, cancels());
+        System.out.printf("RECOVERY first-wallet-creation requests=10 approvals=%d ledgerRows=%d walletCount=%d balance=%d%n",
+                approvals(), ledger.count(), wallets.count(), wallets.findById(1L).orElseThrow().getAvailableBalance());
+    }
 }
