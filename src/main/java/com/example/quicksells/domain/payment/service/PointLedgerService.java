@@ -34,6 +34,16 @@ public class PointLedgerService {
         return wallet;
     }
 
+    // The caller's transaction owns the order; serialize wallet writes only during local credit.
+    @Transactional
+    public PointWallet creditWithWalletLock(Long userId, long amount, PointTransactionType type, TransactionReference ref) {
+        pointWalletRepository.ensureExists(userId);
+        PointWallet wallet = pointWalletRepository.findForUpdateByUserId(userId).orElseThrow();
+        wallet.increaseBalance(amount);
+        saveTransaction(userId, type, amount, ref);
+        return wallet;
+    }
+
     @Transactional
     public PointWallet debit(Long userId, long amount, PointTransactionType type, TransactionReference ref) {
 
