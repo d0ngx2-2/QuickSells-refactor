@@ -70,11 +70,14 @@ public class Payment {
 
     /**
      * 결제 상태
-     * - READY -> APPROVED 또는 FAILED 로 전이
+     * READY → PROCESSING → APPROVED 또는 복구 대기 상태
      */
     @Enumerated(EnumType.STRING)
     @Column(name = "payment_status", nullable = false, length = 30)
     private PaymentStatus paymentStatus;
+
+    @Column(name = "processing_started_at")
+    private LocalDateTime processingStartedAt;
 
     /**
      * 토스 승인 시각
@@ -118,7 +121,34 @@ public class Payment {
      * 승인 완료 상태로 전환
      * - 토스 confirm 성공 이후 호출
      */
+    public void markProcessing(String key) {
+        this.paymentKey = key;
+        this.paymentStatus = PaymentStatus.PROCESSING;
+        this.processingStartedAt = LocalDateTime.now();
+        this.failReason = null;
+    }
+
+    public void markReconciliationRequired(String reason) {
+        this.paymentStatus = PaymentStatus.RECONCILIATION_REQUIRED;
+        this.failReason = truncate(reason, 300);
+    }
+
+    public void markCancellationRequired(String reason) {
+        this.paymentStatus = PaymentStatus.CANCELLATION_REQUIRED;
+        this.failReason = truncate(reason, 300);
+    }
+
+    // Only after a definitive rejection or verified full cancellation.
+    public void markReadyForRetry(String reason) {
+        this.paymentStatus = PaymentStatus.READY;
+        this.paymentKey = null;
+        this.approvedAt = null;
+        this.processingStartedAt = null;
+        this.failReason = truncate(reason, 300);
+    }
+
     public void markAsApproved(String paymentKey) {
+        this.processingStartedAt = null;
         this.paymentKey = paymentKey;
         this.paymentStatus = PaymentStatus.APPROVED;
         this.approvedAt = LocalDateTime.now();
