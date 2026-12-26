@@ -1,9 +1,16 @@
-name: CI/CD Pipeline - Single EC2 Deploy
+name: Manual CI/CD Pipeline - Single EC2 Deploy
 
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
+    inputs:
+      confirm_deployment:
+        description: "Confirm a real deployment after checking credentials and backups"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 env:
   AWS_REGION: ${{ secrets.AWS_REGION }}
@@ -13,132 +20,138 @@ env:
 
 jobs:
   build-and-push:
+    if: ${{ inputs.confirm_deployment && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-          cache: gradle
-
-      - name: Grant execute permission
-        run: chmod +x gradlew
-
+      - name: Check committed configuration
+        run: python3 scripts/check-security-config.py
       - name: Build with Gradle
-        run: ./gradlew clean build -x test
-
+        run: |
+          chmod +x gradlew
+          ./gradlew clean build -x test
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_KEY }}
           aws-region: ${{ env.AWS_REGION }}
-
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Build & Push Docker Image
+      - name: Build and push Docker image
         run: |
-          docker build \
-            -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
-            -t $ECR_REGISTRY/$ECR_REPOSITORY:latest .
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          set -eu
+          docker build -t "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" -t "$ECR_REGISTRY/$ECR_REPOSITORY:latest" .
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
 
   deploy:
     name: Deploy to Single EC2
     runs-on: ubuntu-latest
     needs: build-and-push
-
     steps:
       - name: Deploy via SSH
         uses: appleboy/ssh-action@v1.0.3
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          MYSQL_ROOT_PASSWORD: ${{ secrets.MYSQL_ROOT_PASSWORD }}
+          DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          JWT_SECRET_KEY: ${{ secrets.JWT_SECRET_KEY }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_EMAIL: ${{ secrets.GOOGLE_EMAIL }}
+          GOOGLE_APP_PASSWORD: ${{ secrets.GOOGLE_APP_PASSWORD }}
+          AWS_ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY }}
+          AWS_SECRET_KEY: ${{ secrets.AWS_SECRET_KEY }}
+          AWS_S3_BUCKET: ${{ secrets.AWS_S3_BUCKET }}
+          TOSS_CLIENT_KEY: ${{ secrets.TOSS_CLIENT_KEY }}
+          TOSS_SECRET_KEY: ${{ secrets.TOSS_SECRET_KEY }}
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
+          envs: EC2_HOST,AWS_REGION,ECR_REGISTRY,ECR_REPOSITORY,IMAGE_TAG,MYSQL_ROOT_PASSWORD,DB_USERNAME,DB_PASSWORD,JWT_SECRET_KEY,GOOGLE_CLIENT_ID,GOOGLE_CLIENT_SECRET,GOOGLE_EMAIL,GOOGLE_APP_PASSWORD,AWS_ACCESS_KEY,AWS_SECRET_KEY,AWS_S3_BUCKET,TOSS_CLIENT_KEY,TOSS_SECRET_KEY
           script: |
-            set -e
-
-            echo "ECR 로그인"
-            aws ecr get-login-password --region ${{ secrets.AWS_REGION }} | docker login --username AWS --password-stdin ${{ env.ECR_REGISTRY }}
-
-            echo "최신 이미지 pull"
-            docker pull ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
-
-            echo "기존 앱 컨테이너 삭제"
-            docker rm -f quicksells 2>/dev/null || true
-
-            echo "Redis 컨테이너 실행"
-            docker rm -f quicksells-redis 2>/dev/null || true
-            docker run -d \
-              --name quicksells-redis \
-              --restart always \
-              -p 6379:6379 \
-              redis:7
-
-            echo "MySQL 컨테이너 실행"
-            docker rm -f quicksells-mysql 2>/dev/null || true
-            docker run -d \
-              --name quicksells-mysql \
-              --restart always \
-              -e MYSQL_ROOT_PASSWORD="${{ secrets.MYSQL_ROOT_PASSWORD }}" \
-              -e MYSQL_DATABASE=quicksells \
-              -p 3306:3306 \
-              mysql:8.0
-
-            echo "MySQL 기동 대기"
-            sleep 20
-
-            echo "로그 디렉토리 생성"
+            set -eu
+            : "${EC2_HOST:?Missing EC2_HOST}" "${AWS_REGION:?Missing AWS_REGION}" "${ECR_REGISTRY:?Missing ECR_REGISTRY}" "${ECR_REPOSITORY:?Missing ECR_REPOSITORY}" "${IMAGE_TAG:?Missing IMAGE_TAG}"
+            : "${MYSQL_ROOT_PASSWORD:?Missing MYSQL_ROOT_PASSWORD}" "${DB_USERNAME:?Missing DB_USERNAME}" "${DB_PASSWORD:?Missing DB_PASSWORD}" "${JWT_SECRET_KEY:?Missing JWT_SECRET_KEY}"
+            : "${GOOGLE_CLIENT_ID:?Missing GOOGLE_CLIENT_ID}" "${GOOGLE_CLIENT_SECRET:?Missing GOOGLE_CLIENT_SECRET}" "${GOOGLE_EMAIL:?Missing GOOGLE_EMAIL}" "${GOOGLE_APP_PASSWORD:?Missing GOOGLE_APP_PASSWORD}"
+            : "${AWS_ACCESS_KEY:?Missing AWS_ACCESS_KEY}" "${AWS_SECRET_KEY:?Missing AWS_SECRET_KEY}" "${AWS_S3_BUCKET:?Missing AWS_S3_BUCKET}" "${TOSS_CLIENT_KEY:?Missing TOSS_CLIENT_KEY}" "${TOSS_SECRET_KEY:?Missing TOSS_SECRET_KEY}"
+            if [ "$DB_USERNAME" = root ] || [ "$DB_PASSWORD" = "$MYSQL_ROOT_PASSWORD" ]; then
+              echo "Use a non-root application account and separate credentials."
+              exit 1
+            fi
+            if ! docker network inspect quicksells-internal >/dev/null 2>&1; then
+              docker network create quicksells-internal
+            fi
+            connect_network() {
+              if [ "$(docker inspect --format '{{with index .NetworkSettings.Networks "quicksells-internal"}}yes{{end}}' "$1")" != yes ]; then
+                docker network connect quicksells-internal "$1"
+              fi
+            }
+            # Preserve existing data containers. Existing credentials must be migrated before deployment.
+            if docker container inspect quicksells-redis >/dev/null 2>&1; then
+              connect_network quicksells-redis
+              docker start quicksells-redis >/dev/null
+            else
+              docker run -d --name quicksells-redis --network quicksells-internal --restart always redis:7
+            fi
+            if docker container inspect quicksells-mysql >/dev/null 2>&1; then
+              connect_network quicksells-mysql
+              docker start quicksells-mysql >/dev/null
+            else
+              export MYSQL_DATABASE=quicksells MYSQL_USER="$DB_USERNAME" MYSQL_PASSWORD="$DB_PASSWORD"
+              docker run -d --name quicksells-mysql --network quicksells-internal --restart always \
+                --mount type=volume,source=quicksells-mysql-data,target=/var/lib/mysql \
+                --env MYSQL_ROOT_PASSWORD --env MYSQL_DATABASE --env MYSQL_USER --env MYSQL_PASSWORD mysql:8.0
+              unset MYSQL_PASSWORD
+            fi
+            export MYSQL_PWD="$DB_PASSWORD"
+            ready=false
+            for i in $(seq 1 30); do
+              if docker exec --env MYSQL_PWD quicksells-mysql mysql -h 127.0.0.1 -u "$DB_USERNAME" -D quicksells -e "SELECT 1" >/dev/null 2>&1; then
+                ready=true
+                break
+              fi
+              sleep 2
+            done
+            unset MYSQL_PWD
+            if [ "$ready" != true ]; then
+              echo "Database account is not ready. Migrate credentials safely; existing app container was not removed."
+              exit 1
+            fi
+            aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+            docker pull "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
             sudo mkdir -p /home/ubuntu/logs
             sudo chown -R ubuntu:ubuntu /home/ubuntu/logs
-
-            echo "신규 컨테이너 실행"
-            docker run -d \
-              --name quicksells \
-              --add-host=host.docker.internal:host-gateway \
-              -p 8080:8080 \
-              --restart always \
+            export SPRING_PROFILES_ACTIVE=prod SPRING_DATA_REDIS_HOST=quicksells-redis SPRING_DATA_REDIS_PORT=6379
+            export DB_URL="jdbc:mysql://quicksells-mysql:3306/quicksells?serverTimezone=Asia/Seoul&characterEncoding=UTF-8"
+            export GOOGLE_REDIRECT_URI="http://$EC2_HOST:8080/login/oauth2/code/google"
+            export FRONTEND_REDIRECT_URL="http://$EC2_HOST:8080" BACKEND_SERVER_NAME="$EC2_HOST"
+            export LOGGING_FILE_PATH=/home/ubuntu/logs/quicksells.log PROMETHEUS_PATH=/actuator/prometheus
+            docker rm -f quicksells 2>/dev/null || true
+            docker run -d --name quicksells --network quicksells-internal -p 8080:8080 --restart always \
               -v /home/ubuntu/logs:/home/ubuntu/logs \
-              -e SPRING_PROFILES_ACTIVE=prod \
-              -e SPRING_DATA_REDIS_HOST=host.docker.internal \
-              -e SPRING_DATA_REDIS_PORT=6379 \
-              -e DB_URL="jdbc:mysql://host.docker.internal:3306/quicksells?serverTimezone=Asia/Seoul&characterEncoding=UTF-8" \
-              -e DB_USERNAME="root" \
-              -e DB_PASSWORD="${{ secrets.DB_PASSWORD }}" \
-              -e GOOGLE_CLIENT_ID="dummy-google-client-id" \
-              -e GOOGLE_CLIENT_SECRET="dummy-google-client-secret" \
-              -e GOOGLE_REDIRECT_URI="http://${{ secrets.EC2_HOST }}:8080/login/oauth2/code/google" \
-              -e FRONTEND_REDIRECT_URL="http://${{ secrets.EC2_HOST }}:8080" \
-              -e BACKEND_SERVER_NAME="${{ secrets.EC2_HOST }}" \
-              -e GOOGLE_EMAIL="dummy@gmail.com" \
-              -e GOOGLE_APP_PASSWORD="dummy-app-password" \
-              -e JWT_SECRET_KEY="${{ secrets.JWT_SECRET_KEY }}" \
-              -e AWS_REGION="${{ secrets.AWS_REGION }}" \
-              -e AWS_ACCESS_KEY="${{ secrets.AWS_ACCESS_KEY }}" \
-              -e AWS_SECRET_KEY="${{ secrets.AWS_SECRET_KEY }}" \
-              -e AWS_S3_BUCKET="dummy-bucket" \
-              -e TOSS_CLIENT_KEY="${{ secrets.TOSS_CLIENT_KEY }}" \
-              -e TOSS_SECRET_KEY="${{ secrets.TOSS_SECRET_KEY }}" \
-              -e LOGGING_FILE_PATH="/home/ubuntu/logs/quicksells.log" \
-              -e PROMETHEUS_PATH="/actuator/prometheus" \
-              ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
-
-            echo "헬스 체크"
-            for i in {1..30}; do
-              sleep 5
-              if curl -s http://localhost:8080/actuator/health | grep "UP"; then
-                echo "헬스 체크 성공"
+              --env SPRING_PROFILES_ACTIVE --env SPRING_DATA_REDIS_HOST --env SPRING_DATA_REDIS_PORT \
+              --env DB_URL --env DB_USERNAME --env DB_PASSWORD \
+              --env GOOGLE_CLIENT_ID --env GOOGLE_CLIENT_SECRET --env GOOGLE_REDIRECT_URI \
+              --env FRONTEND_REDIRECT_URL --env BACKEND_SERVER_NAME --env GOOGLE_EMAIL --env GOOGLE_APP_PASSWORD \
+              --env JWT_SECRET_KEY --env AWS_REGION --env AWS_ACCESS_KEY --env AWS_SECRET_KEY --env AWS_S3_BUCKET \
+              --env TOSS_CLIENT_KEY --env TOSS_SECRET_KEY --env LOGGING_FILE_PATH --env PROMETHEUS_PATH \
+              "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+            for i in $(seq 1 30); do
+              if curl -fsS http://localhost:8080/actuator/health | grep -q UP; then
+                echo "Health check passed"
                 exit 0
               fi
+              sleep 5
             done
-
-            echo "헬스 체크 실패"
-            docker logs quicksells --tail 200
+            echo "Health check failed"
             exit 1

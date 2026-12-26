@@ -13,19 +13,6 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: ${{ secrets.QUICKSELLS_RESUME_DB_ROOT_PASSWORD }}
-          MYSQL_DATABASE: quicksells_resume
-          MYSQL_USER: resume_test
-          MYSQL_PASSWORD: ${{ secrets.QUICKSELLS_RESUME_DB_PASSWORD }}
-        ports:
-          - 33067:3306
-        options: >-
-          --health-cmd="mysqladmin ping -h localhost -p[REDACTED-HISTORICAL-CREDENTIAL]"
-          --health-interval=5s --health-timeout=5s --health-retries=30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,6 +21,32 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Check committed configuration
+        run: python3 scripts/check-security-config.py
+      - name: Start isolated MySQL with fresh credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MYSQL_ROOT_PASSWORD="$(openssl rand -hex 32)"
+          export MYSQL_PASSWORD="$(openssl rand -hex 32)"
+          export MYSQL_DATABASE=quicksells_resume
+          export MYSQL_USER=resume_test
+          echo "::add-mask::$MYSQL_ROOT_PASSWORD"
+          echo "::add-mask::$MYSQL_PASSWORD"
+          printf 'QUICKSELLS_RESUME_DB_PASSWORD=%s\n' "$MYSQL_PASSWORD" >> "$GITHUB_ENV"
+          docker run -d --rm --name quicksells-resume-mysql \
+            --publish 127.0.0.1:33067:3306 \
+            --env MYSQL_ROOT_PASSWORD --env MYSQL_PASSWORD \
+            --env MYSQL_DATABASE --env MYSQL_USER mysql:8.4
+          for i in $(seq 1 60); do
+            if docker exec quicksells-resume-mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -h 127.0.0.1 -u "$MYSQL_USER" -D "$MYSQL_DATABASE" -e "SELECT 1"' >/dev/null 2>&1; then
+              echo "Isolated MySQL ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Isolated MySQL did not become ready"
+          exit 1
       - name: Run isolated tests using Java 17 and disposable MySQL
         run: |
           chmod +x gradlew
@@ -57,3 +70,6 @@ jobs:
                       error = case.find('error')
                   print('TEST_CASE', 'FAIL' if error is not None else 'SKIP' if case.find('skipped') is not None else 'PASS', case.get('name'))
           PY
+      - name: Remove disposable MySQL
+        if: always()
+        run: docker rm -f quicksells-resume-mysql >/dev/null 2>&1 || true

@@ -68,7 +68,11 @@ class PaymentConcurrencyValidationTest {
             HikariConfig config = new HikariConfig();
             config.setJdbcUrl("jdbc:mysql://127.0.0.1:33067/quicksells_resume?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC");
             config.setUsername("resume_test");
-            config.setPassword(System.getenv("QUICKSELLS_RESUME_DB_PASSWORD"));
+            String password = System.getenv("QUICKSELLS_RESUME_DB_PASSWORD");
+            if (password == null || password.isBlank()) {
+                throw new IllegalStateException("QUICKSELLS_RESUME_DB_PASSWORD must be supplied for the disposable MySQL test");
+            }
+            config.setPassword(password);
             config.setMaximumPoolSize(16);
             config.setMinimumIdle(2);
             config.setConnectionTimeout(60_000);
