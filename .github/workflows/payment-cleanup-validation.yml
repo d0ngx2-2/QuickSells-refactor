@@ -1,0 +1,75 @@
+name: Isolated payment cleanup and regression validation
+
+on:
+  push:
+    branches:
+      - test/payment-cleanup-validation-20261227
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check committed configuration
+        run: python3 scripts/check-security-config.py
+      - name: Start isolated MySQL with fresh credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MYSQL_ROOT_PASSWORD="$(openssl rand -hex 32)"
+          export MYSQL_PASSWORD="$(openssl rand -hex 32)"
+          export MYSQL_DATABASE=quicksells_resume
+          export MYSQL_USER=resume_test
+          echo "::add-mask::$MYSQL_ROOT_PASSWORD"
+          echo "::add-mask::$MYSQL_PASSWORD"
+          printf 'QUICKSELLS_RESUME_DB_PASSWORD=%s\n' "$MYSQL_PASSWORD" >> "$GITHUB_ENV"
+          docker run -d --rm --name quicksells-resume-mysql \
+            --publish 127.0.0.1:33067:3306 \
+            --env MYSQL_ROOT_PASSWORD --env MYSQL_PASSWORD \
+            --env MYSQL_DATABASE --env MYSQL_USER mysql:8.4
+          for i in $(seq 1 60); do
+            if docker exec quicksells-resume-mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -h 127.0.0.1 -u "$MYSQL_USER" -D "$MYSQL_DATABASE" -e "SELECT 1"' >/dev/null 2>&1; then
+              echo "Isolated MySQL ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Isolated MySQL did not become ready"
+          exit 1
+      - name: Run isolated tests using Java 17 and disposable MySQL
+        run: |
+          chmod +x gradlew
+          printf "\napply from: 'resume-validation.gradle'\n" >> build.gradle
+          ./gradlew resumeTest --tests '*PaymentCleanupValidationTest' --no-daemon --console=plain
+      - name: Print compact test results (no artifact or cache upload)
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob
+          import xml.etree.ElementTree as ET
+          files = glob.glob('build/test-results/resumeTest/TEST-*.xml')
+          if not files:
+              print('No test XML generated')
+          for file in files:
+              suite = ET.parse(file).getroot()
+              print('TEST_SUMMARY', suite.get('name'), 'tests='+suite.get('tests', '0'), 'failures='+suite.get('failures', '0'), 'errors='+suite.get('errors', '0'), 'skipped='+suite.get('skipped', '0'))
+              for case in suite.findall('testcase'):
+                  error = case.find('failure')
+                  if error is None:
+                      error = case.find('error')
+                  print('TEST_CASE', 'FAIL' if error is not None else 'SKIP' if case.find('skipped') is not None else 'PASS', case.get('name'))
+          PY
+      - name: Remove disposable MySQL
+        if: always()
+        run: docker rm -f quicksells-resume-mysql >/dev/null 2>&1 || true
