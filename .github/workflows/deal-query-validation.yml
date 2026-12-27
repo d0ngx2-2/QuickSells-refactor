@@ -1,0 +1,60 @@
+name: Isolated deal query validation
+on:
+  push:
+    branches: [test/deal-query-validation-20261227]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check committed configuration
+        run: python3 scripts/check-security-config.py
+      - name: Start isolated MySQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MYSQL_ROOT_PASSWORD="$(openssl rand -hex 32)"
+          export MYSQL_PASSWORD="$(openssl rand -hex 32)"
+          export MYSQL_DATABASE=quicksells_query
+          export MYSQL_USER=query_test
+          echo "::add-mask::$MYSQL_ROOT_PASSWORD"
+          echo "::add-mask::$MYSQL_PASSWORD"
+          printf 'QUICKSELLS_QUERY_DB_PASSWORD=%s\n' "$MYSQL_PASSWORD" >> "$GITHUB_ENV"
+          docker run -d --rm --name quicksells-query-mysql --publish 127.0.0.1:33068:3306 --env MYSQL_ROOT_PASSWORD --env MYSQL_PASSWORD --env MYSQL_DATABASE --env MYSQL_USER mysql:8.4
+          for i in $(seq 1 60); do
+            if docker exec quicksells-query-mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -h 127.0.0.1 -u "$MYSQL_USER" -D "$MYSQL_DATABASE" -e "SELECT 1"' >/dev/null 2>&1; then
+              docker exec quicksells-query-mysql mysql --version
+              lscpu | grep -E '^CPU\(s\):|^Model name:' || true
+              free -m
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Compare actual repository and lazy loading baseline
+        run: |
+          chmod +x gradlew
+          printf "\napply from: 'resume-validation.gradle'\n" >> build.gradle
+          ./gradlew resumeTest --tests 'com.example.quicksells.domain.deal.validation.DealQueryValidationTest' --no-daemon --console=plain
+      - name: Print compact results
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          for file in glob.glob('build/test-results/resumeTest/TEST-*.xml'):
+              s=ET.parse(file).getroot()
+              print('TEST_SUMMARY', s.get('name'), 'tests='+s.get('tests','0'), 'failures='+s.get('failures','0'), 'errors='+s.get('errors','0'), 'skipped='+s.get('skipped','0'))
+          PY
+      - name: Remove disposable MySQL
+        if: always()
+        run: docker rm -f quicksells-query-mysql >/dev/null 2>&1 || true
