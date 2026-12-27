@@ -5,6 +5,7 @@ import com.example.quicksells.domain.payment.entity.Payment;
 import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import java.time.LocalDateTime;
@@ -20,6 +21,16 @@ public interface PaymentRepository extends JpaRepository<Payment, Long> {
     boolean existsByOrderId(String orderId);
 
     List<Payment> findTop200ByPaymentStatusAndCreatedAtBeforeOrderByCreatedAtAsc(PaymentStatus status, LocalDateTime cutoff);
+
+    // Recheck the current state when updating: don't overwrite a concurrent approval claim.
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("update Payment p set p.paymentStatus = :failedStatus, p.failReason = :reason " +
+           "where p.id in :ids and p.paymentStatus = :readyStatus and p.createdAt < :cutoff")
+    int expireStillReadyPayments(@Param("ids") List<Long> ids,
+                                 @Param("readyStatus") PaymentStatus readyStatus,
+                                 @Param("failedStatus") PaymentStatus failedStatus,
+                                 @Param("cutoff") LocalDateTime cutoff,
+                                 @Param("reason") String reason);
 
     /**
      *  중요: 메서드명은 엔티티 필드명(paymentKey)과 일치해야 함
