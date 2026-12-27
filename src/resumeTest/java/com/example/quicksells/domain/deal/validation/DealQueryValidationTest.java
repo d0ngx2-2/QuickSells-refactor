@@ -25,7 +25,13 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.function.Supplier;
+import com.example.quicksells.domain.appraise.entity.QAppraise;
+import com.example.quicksells.domain.auction.entity.QAuction;
+import com.example.quicksells.domain.item.entity.QItem;
+import com.example.quicksells.domain.user.entity.QUser;
+import com.querydsl.core.types.Projections;
+import jakarta.persistence.EntityManager;
+import static com.example.quicksells.domain.deal.entity.QDeal.deal;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -131,9 +137,37 @@ class DealQueryValidationTest {
     }
 
     private record Sample(double seconds, long queries, long total, List<List<Object>> rows) {}
-    private record Pair(Sample baseline, Sample optimized) {}
+    private record Pair(Sample baseline, Sample optimized, Sample candidate) {}
 
-    private Sample measure(int page, boolean optimized) {
+    // Test-only candidate. Take the requested 100 IDs before joining; all other
+    // mappings are exactly those of the existing repository's findAllDeals.
+    private Page<DealGetAllQueryResponse> fetchPageIdsFirst(EntityManager em, int p) {
+        var f = new JPAQueryFactory(em);
+        var ids = f.select(deal.id).from(deal).orderBy(deal.createdAt.desc())
+            .offset((long)p*SIZE).limit(SIZE).fetch();
+        QAuction auction = new QAuction("auction");
+        QAppraise appraise = new QAppraise("appraise");
+        QAppraise auctionAppraise = new QAppraise("auctionAppraise");
+        QItem item = new QItem("item");
+        QItem auctionItem = new QItem("auctionItem");
+        QUser sellerA = new QUser("sellerA");
+        QUser sellerB = new QUser("sellerB");
+        QUser buyer = new QUser("buyer");
+        List<DealGetAllQueryResponse> content = f.select(Projections.constructor(
+            DealGetAllQueryResponse.class, deal.id, deal.dealPrice, deal.status, deal.createdAt,
+            appraise.appraiseStatus.coalesce(auctionAppraise.appraiseStatus), auction.status,
+            item.id.coalesce(auctionItem.id), item.name.coalesce(auctionItem.name),
+            sellerA.id.coalesce(sellerB.id), sellerA.name.coalesce(sellerB.name), buyer.id, buyer.name))
+            .from(deal).leftJoin(deal.appraise, appraise).leftJoin(appraise.item, item)
+            .leftJoin(item.seller, sellerA).leftJoin(deal.auction, auction)
+            .leftJoin(auction.buyer, buyer).leftJoin(auction.appraise, auctionAppraise)
+            .leftJoin(auctionAppraise.item, auctionItem).leftJoin(auctionItem.seller, sellerB)
+            .where(deal.id.in(ids)).orderBy(deal.createdAt.desc()).fetch();
+        Long total = f.select(deal.count()).from(deal).fetchOne();
+        return new PageImpl<>(content, PageRequest.of(p,SIZE), total);
+    }
+
+    private Sample measure(int page, int mode) {
         var stats = emf.unwrap(SessionFactory.class).getStatistics();
         var em = emf.createEntityManager();
         try {
@@ -141,7 +175,9 @@ class DealQueryValidationTest {
             stats.clear();
             long start = System.nanoTime();
             Page<DealGetAllQueryResponse> result;
-            if (optimized) {
+            if (mode == 2) {
+                result = fetchPageIdsFirst(em,page);
+            } else if (mode == 1) {
                 result = new DealCustomRepositoryImpl(new JPAQueryFactory(em)).findAllDeals(PageRequest.of(page,SIZE));
             } else {
                 var deals = em.createQuery("SELECT d FROM Deal d ORDER BY d.createdAt DESC", Deal.class)
@@ -173,10 +209,10 @@ class DealQueryValidationTest {
         }
     }
 
-    private Pair pair(int page, boolean optimizedFirst) {
-        Sample a,b;
-        if(optimizedFirst) { b=measure(page,true); a=measure(page,false); }
-        else { a=measure(page,false); b=measure(page,true); }
+    private Pair pair(int page, int order) {
+        Sample[] x=new Sample[3];
+        for(int i=0;i<3;i++){int mode=(i+order)%3;x[mode]=measure(page,mode);}
+        Sample a=x[0], b=x[1], c=x[2];
         assertEquals(COUNT,a.total);
         assertEquals(COUNT,b.total);
         assertEquals(SIZE,a.rows.size());
@@ -185,26 +221,29 @@ class DealQueryValidationTest {
         assertEquals((long)(COUNT-page*SIZE),b.rows.get(0).get(0));
         assertEquals(2L,b.queries,"One page SELECT and one COUNT");
         assertTrue(a.queries>b.queries);
-        return new Pair(a,b);
+        assertEquals(COUNT,c.total);
+        assertEquals(a.rows,c.rows,"Candidate output must match all fields and order");
+        assertEquals(3L,c.queries);
+        return new Pair(a,b,c);
     }
 
     @Test void compareExistingQueryWithPerRowLazyBaseline() {
         seed();
-        for (int p:PAGES) for(int i=0;i<WARMUP;i++) pair(p,i%2!=0);
-        List<Sample> before=new ArrayList<>(),after=new ArrayList<>();
+        for (int p:PAGES) for(int i=0;i<WARMUP;i++) pair(p,i%3);
+        List<Sample> before=new ArrayList<>(),after=new ArrayList<>(),candidate=new ArrayList<>();
         for(int p:PAGES) {
             for(int i=0;i<REPEATS;i++) {
-                var pair=pair(p,(i+p)%2!=0);
-                before.add(pair.baseline); after.add(pair.optimized);
+                var pair=pair(p,(i+p)%3);
+                before.add(pair.baseline); after.add(pair.optimized); candidate.add(pair.candidate);
                 System.out.printf(Locale.ROOT,
-                    "QUERY_SAMPLE page=%d repeat=%d baselineSeconds=%.6f optimizedSeconds=%.6f baselineSql=%d optimizedSql=%d rows=%d nullBuyer=%d equal=true%n",
-                    p,i+1,pair.baseline.seconds,pair.optimized.seconds,pair.baseline.queries,pair.optimized.queries,
+                    "QUERY_SAMPLE page=%d repeat=%d baselineSeconds=%.6f optimizedSeconds=%.6f candidateSeconds=%.6f baselineSql=%d optimizedSql=%d candidateSql=%d rows=%d nullBuyer=%d equal=true%n",
+                    p,i+1,pair.baseline.seconds,pair.optimized.seconds,pair.candidate.seconds,pair.baseline.queries,pair.optimized.queries,pair.candidate.queries,
                     pair.optimized.rows.size(),pair.optimized.rows.stream().filter(r->r.get(10)==null).count());
             }
         }
         System.out.printf(Locale.ROOT,
-            "QUERY_RESULT count=%d size=%d pages=0,249,499 warmupPerPage=%d repeatsPerPage=%d samples=%d baselineMeanSeconds=%.6f optimizedMeanSeconds=%.6f baselineSqlMin=%d baselineSqlMax=%d optimizedSqlMin=%d optimizedSqlMax=%d matchedRows=%d nullableBuyerRows=%d mismatches=0%n",
-            COUNT,SIZE,WARMUP,REPEATS,before.size(),mean(before),mean(after),
+            "QUERY_RESULT count=%d size=%d pages=0,249,499 warmupPerPage=%d repeatsPerPage=%d samples=%d baselineMeanSeconds=%.6f optimizedMeanSeconds=%.6f candidateMeanSeconds=%.6f candidateSqlMin=%d candidateSqlMax=%d baselineSqlMin=%d baselineSqlMax=%d optimizedSqlMin=%d optimizedSqlMax=%d matchedRows=%d nullableBuyerRows=%d mismatches=0%n",
+            COUNT,SIZE,WARMUP,REPEATS,before.size(),mean(before),mean(after),mean(candidate),minSql(candidate),maxSql(candidate),
             minSql(before),maxSql(before),minSql(after),maxSql(after),
             after.stream().mapToInt(s->s.rows.size()).sum(),
             after.stream().flatMap(s->s.rows.stream()).filter(r->r.get(10)==null).count());
