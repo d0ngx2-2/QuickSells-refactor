@@ -51,7 +51,7 @@ jobs:
         run: |
           chmod +x gradlew
           printf "\napply from: 'resume-validation.gradle'\n" >> build.gradle
-          ./gradlew resumeTest --tests '*PaymentCleanupValidationTest' --no-daemon --console=plain
+          ./gradlew resumeTest --no-daemon --console=plain
       - name: Print compact test results (no artifact or cache upload)
         if: always()
         run: |
